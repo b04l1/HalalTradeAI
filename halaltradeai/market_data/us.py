@@ -1,13 +1,19 @@
-"""US stock-data adapter boundary. No feed or FX source is connected."""
+"""US stock-data boundary with an explicitly supplied historical provider."""
 
 from datetime import date
 from typing import Iterable
 
-from halaltradeai.market_data import Market, Quote, Stock
+from halaltradeai.market_data import DailyCandle, Market, MarketDataProvider, Stock
 
 
 class USMarketData:
-    def history(self, stock: Stock, start: date, end: date) -> Iterable[Quote]:
-        if stock.market is not Market.US or start > end:
+    def __init__(self, provider: MarketDataProvider | None = None) -> None:
+        self.provider = provider
+
+    def history(self, stock: Stock, start: date, end: date) -> Iterable[DailyCandle]:
+        if (not isinstance(stock, Stock) or stock.market is not Market.US
+                or type(start) is not date or type(end) is not date or start > end):
             raise ValueError("Expected a US stock and an ordered date range")
-        raise NotImplementedError("Supply verified US historical stock data and dated FX rates")
+        if self.provider is None:
+            raise NotImplementedError("Supply a US historical stock-data provider")
+        return self.provider.history(stock, start, end)

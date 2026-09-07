@@ -1,9 +1,14 @@
-# HalalTradeAI — Phase 1
+# HalalTradeAI — Phase 2A
 
-An offline Python 3.12 scaffold for Sharia-screened stock research, backtesting,
-and cash-only paper trading in Saudi and US stocks. Default simulation capital
-is **SAR 2,000**. There are no brokerage connections, live orders, network feeds,
-web UI, or third-party dependencies.
+A Python 3.12 scaffold for Sharia-screened stock research, offline backtesting,
+and cash-only paper trading in Saudi and US stocks. Phase 2A adds historical
+**daily OHLCV downloads only**. Default simulation capital is **SAR 2,000**.
+There are no live prices, streaming, brokerage connections, live order execution,
+web UI, database, or application data cache.
+
+**yfinance is a temporary development/research provider, not a production
+market-data source.** Replace it with a licensed provider before production use.
+See the [yfinance project and data-use notice](https://pypi.org/project/yfinance/).
 
 ## Run the checks
 
@@ -12,14 +17,19 @@ From the repository root, use Python 3.12:
 ```powershell
 python --version
 python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 The existing development environment uses Python 3.12.10. On macOS/Linux, use
-`python3.12 -m venv .venv` and `.venv/bin/python -m unittest discover -s tests -v`.
-`requirements.txt` deliberately has no packages to install. Tests use `unittest`;
-all synthetic prices, FX values and classifications are explicitly marked as
-`TEST_ONLY` fixtures under `tests/`. No market data or Sharia rulings are bundled.
+`python3.12 -m venv .venv`, `.venv/bin/python -m pip install -r requirements.txt`,
+and `.venv/bin/python -m unittest discover -s tests -v`.
+`requirements.txt` adds only yfinance as a direct dependency; pip installs its
+required dependencies, including pandas. Tests use standard-library `unittest`
+and mock all external market-data requests, so the normal test suite needs no
+internet access. Synthetic prices, FX values and classifications are explicitly
+marked as `TEST_ONLY` fixtures under `tests/`. No market data or Sharia rulings
+are bundled.
 
 ## Architecture
 
@@ -27,9 +37,11 @@ all synthetic prices, FX values and classifications are explicitly marked as
 halaltradeai/
   config.py           Simulation defaults, validated limits, logging setup
   market_data/
-    __init__.py       Stock, Market, Quote, MarketDataProvider interface
-    saudi.py          Unconnected Saudi stock-data adapter
-    us.py             Unconnected US stock-data adapter
+    __init__.py       Stock, Market, Quote, DailyCandle, MarketDataProvider interface
+    saudi.py          Saudi boundary accepting a historical provider
+    us.py             US boundary accepting a historical provider
+    yahoo.py          Isolated yfinance daily-data adapter (research/development)
+    download.py       Manual historical-download CLI
   sharia.py           Status/evidence models, screening interface, local CSV provider
   strategy.py         Strategy interface and HOLD-only baseline
   risk.py             Whole-share sizing, exposure caps, maximum-loss gate
@@ -37,6 +49,7 @@ halaltradeai/
   paper_trading.py    Screened, risk-checked simulated orders and fills
   backtesting.py      Single-stock replay using the paper-trading account
 tests/
+  test_market_data.py Mocked daily ingestion, validation, normalization and CLI
   test_sharia.py      Explicit exclusions and evidence validation
   test_risk.py        Sizing, exposure, losses, cash and input controls
   test_simulation.py  Shared execution gates and replay behavior
@@ -56,6 +69,67 @@ Models are typed dataclasses. Interfaces use `typing.Protocol`; no service
 framework, database, dependency-injection container, or brokerage abstraction is
 needed. Use `PaperTradingAccount` for orders. `Portfolio` is a low-level accounting
 component: its cash/ownership checks do not replace screening and risk checks.
+
+## Historical daily market data
+
+From the repository root with the virtual environment activated:
+
+```powershell
+python -m halaltradeai.market_data.download 2222.SR 2025-01-01 2025-12-31
+python -m halaltradeai.market_data.download AAPL 2025-01-01 2025-12-31
+```
+
+The package is named `halaltradeai`. Without activation, replace `python` with
+`.\.venv\Scripts\python.exe` on Windows or `.venv/bin/python` on macOS/Linux.
+These manual commands contact Yahoo and print the symbol, candle count, first
+and last dates, and first and last closes. Invalid input, empty/malformed data,
+or provider failure produces an error and a nonzero exit code.
+
+Saudi symbols use four digits plus `.SR`, including `2222.SR`, `1120.SR`, and
+`2010.SR`. US symbols use one to five uppercase letters, optionally followed by
+a hyphen and share-class letter, including `AAPL`, `MSFT`, `NVDA`, and `BRK-B`.
+Whitespace, lowercase, unsupported syntax, and market/symbol mismatches are
+rejected before downloading. Syntax validation does not verify an instrument's
+listing or asset type; missing symbols/data still fail the request.
+
+`MarketDataProvider.history(stock, start, end)` accepts a `Stock` and two plain
+`datetime.date` values. Both boundaries are **inclusive**; the Yahoo adapter
+translates the end to Yahoo's exclusive boundary. The end must precede today's
+exchange-local date, so unfinished/current-day bars are never requested.
+`YFinanceMarketData` implements this interface for both markets. The existing
+`SaudiMarketData` and `USMarketData` boundaries accept any `MarketDataProvider`
+through their constructor, including `SaudiMarketData(YFinanceMarketData())`.
+Without an explicitly supplied provider, they remain unconnected.
+
+Each immutable `DailyCandle` contains `symbol`, `as_of` (the trading date),
+`open`, `high`, `low`, `close`, optional `adjusted_close`, integer `volume`, and
+`market`. Prices are finite positive `Decimal` values in SAR or USD, always
+constructed from decimal text. For Yahoo floats that round-trip exactly through
+binary32, the adapter uses the shortest decimal text preserving that binary32
+value (for example, `28.049999237060547` becomes `28.05`). This infers binary32
+origin; floats alone cannot establish the original decimal intent. Other floats
+use `Decimal(str(value))`; strings and Decimals retain their supplied precision.
+The same conversion applies to OHLC and adjusted close, with no fixed number of
+decimal places. It reuses NumPy, already required by yfinance.
+OHLC bounds and nonnegative whole-share volume are validated. Missing adjusted
+close becomes `None`; it is never replaced with close. Missing/invalid OHLCV
+rejects the dataset, as do duplicate normalized dates and out-of-range rows.
+
+Aware timestamps are converted to `Asia/Riyadh` for Saudi or `America/New_York`
+for US before extracting their calendar date. Naive daily timestamps are treated
+as exchange-local labels. The result is sorted chronologically; gaps stay gaps.
+No holiday calendar, completeness guarantee, forward fill, or synthetic candles
+are added. The adapter requests `interval="1d"`, disables automatic/back
+adjustment and repair, and retains NaN rows for validation. It validates the
+frame yfinance returns; it cannot recover information already changed or omitted
+upstream by Yahoo/yfinance. Provider-adjusted close is kept separate from OHLC.
+
+Only `market_data/yahoo.py` imports yfinance/pandas/NumPy. Replacing that adapter with
+a licensed implementation of `MarketDataProvider` does not change strategy,
+backtesting, portfolio, or risk modules. The previously unused history contract
+now returns candles rather than simulation `Quote` objects. `Quote` is unchanged:
+turning candles into simulation quotes still requires an explicit price choice
+and dated FX, which this ingestion phase does not supply.
 
 ## Sharia evidence is required
 
@@ -98,9 +172,8 @@ supplied price update liquidates that holding at the observed price.
 
 ## Prices, currencies and replay
 
-The Saudi and US adapters intentionally raise `NotImplementedError`: they must
-be supplied with an appropriate verified historical data source in a later phase.
-They do not fabricate prices, request credentials, or contact any service.
+Historical ingestion supplies native-currency daily candles only. It does not
+connect downloaded candles to the simulation automatically or fetch FX rates.
 
 `Quote.price` is the stock's native currency (SAR for Saudi, USD for US).
 Every quote requires an explicit positive `Decimal` `sar_per_unit` conversion

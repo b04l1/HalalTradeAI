@@ -1,1 +1,3 @@
-# Python 3.12. Standard library only; no packages to install.
+# Temporary research/development market data; not a production feed.
+yfinance==1.7.0
+pytest

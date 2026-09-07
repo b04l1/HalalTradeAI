@@ -1,4 +1,4 @@
-"""Stock-only models; prices and FX must come from caller-supplied evidence."""
+"""Provider-independent stock, daily candle and simulation quote contracts."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -52,5 +52,40 @@ class Quote:
         return self.price * self.sar_per_unit
 
 
+@dataclass(frozen=True)
+class DailyCandle:
+    """One exchange-local trading date; prices are in the market's currency."""
+
+    symbol: str
+    as_of: date
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: int
+    market: Market
+    adjusted_close: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        Stock(self.symbol, self.market)
+        if type(self.as_of) is not date:
+            raise ValueError("Daily candle requires a date")
+        for name in ("open", "high", "low", "close"):
+            require_positive_decimal(getattr(self, name), name)
+        if self.adjusted_close is not None:
+            require_positive_decimal(self.adjusted_close, "adjusted_close")
+        if self.high < max(self.open, self.close, self.low):
+            raise ValueError("high must be >= open, close and low")
+        if self.low > min(self.open, self.close, self.high):
+            raise ValueError("low must be <= open, close and high")
+        if type(self.volume) is not int or self.volume < 0:
+            raise ValueError("volume must be a nonnegative integer")
+
+
 class MarketDataProvider(Protocol):
-    def history(self, stock: Stock, start: date, end: date) -> Iterable[Quote]: ...
+    def history(self, stock: Stock, start: date, end: date) -> Iterable[DailyCandle]:
+        """Return nonempty, unique daily candles in order; inclusive local dates.
+
+        Invalid inputs/data raise ValueError; provider failures raise RuntimeError.
+        """
+        ...
