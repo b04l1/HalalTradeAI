@@ -1,8 +1,10 @@
-# HalalTradeAI — Phase 2A
+# HalalTradeAI — Phase 2B
 
 A Python 3.12 scaffold for Sharia-screened stock research, offline backtesting,
 and cash-only paper trading in Saudi and US stocks. Phase 2A adds historical
 **daily OHLCV downloads only**. Default simulation capital is **SAR 2,000**.
+Phase 2B requires verified AAOIFI assessments and an explicit freshness policy
+at the existing Sharia gate. It connects no Sharia API.
 There are no live prices, streaming, brokerage connections, live order execution,
 web UI, database, or application data cache.
 
@@ -18,15 +20,15 @@ From the repository root, use Python 3.12:
 python --version
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
 The existing development environment uses Python 3.12.10. On macOS/Linux, use
 `python3.12 -m venv .venv`, `.venv/bin/python -m pip install -r requirements.txt`,
-and `.venv/bin/python -m unittest discover -s tests -v`.
-`requirements.txt` adds only yfinance as a direct dependency; pip installs its
-required dependencies, including pandas. Tests use standard-library `unittest`
-and mock all external market-data requests, so the normal test suite needs no
+and `.venv/bin/python -m pytest -q`.
+`requirements.txt` includes yfinance and pytest for development/testing; pip
+installs their required dependencies, including pandas. Tests use `unittest`
+with pytest discovery and mock external market-data requests, so the suite needs no
 internet access. Synthetic prices, FX values and classifications are explicitly
 marked as `TEST_ONLY` fixtures under `tests/`. No market data or Sharia rulings
 are bundled.
@@ -42,7 +44,7 @@ halaltradeai/
     us.py             US boundary accepting a historical provider
     yahoo.py          Isolated yfinance daily-data adapter (research/development)
     download.py       Manual historical-download CLI
-  sharia.py           Status/evidence models, screening interface, local CSV provider
+  sharia.py           AAOIFI evidence gate, local CSV provider, inactive Zoya boundary
   strategy.py         Strategy interface and HOLD-only baseline
   risk.py             Whole-share sizing, exposure caps, maximum-loss gate
   portfolio.py        In-memory cash and long-stock position ledger
@@ -67,8 +69,11 @@ Caller-supplied historical prices + dated FX
 
 Models are typed dataclasses. Interfaces use `typing.Protocol`; no service
 framework, database, dependency-injection container, or brokerage abstraction is
-needed. Use `PaperTradingAccount` for orders. `Portfolio` is a low-level accounting
-component: its cash/ownership checks do not replace screening and risk checks.
+needed. `PaperTradingAccount.buy` is the only supported purchase entry point;
+it enforces Sharia screening and risk checks before committing the ledger.
+`Portfolio` is a low-level accounting component with no public `buy` method.
+Its `_apply_buy` operation is internal; direct ledger mutation is not a supported
+trading API. Sales remain available after a holding loses Sharia eligibility.
 
 ## Historical daily market data
 
@@ -133,37 +138,75 @@ and dated FX, which this ingestion phase does not supply.
 
 ## Sharia evidence is required
 
-Only the exact `SHARIA_COMPLIANT` status is eligible. `HARAM`, `DOUBTFUL`,
-`UNKNOWN`, absent records, provider failures, and records outside their validity
-window are excluded. The AI and the strategy never infer or manufacture a ruling.
-Stock identity includes its market, so identical symbols in different markets
-cannot share a screening record accidentally.
+The existing `is_eligible(provider, stock, on_date) -> bool` is the shared decision
+used by paper trading and backtesting. Approval requires **COMPLIANT**, explicitly
+recorded **AAOIFI** methodology, **VERIFIED** provenance, a nonempty source and
+verifier, a report date, and a verification date. `NON_COMPLIANT`, `QUESTIONABLE`,
+`UNRATED`, `UNKNOWN`, missing/malformed evidence, provider errors, unknown
+methodology, and inferred or sandbox evidence all fail closed. Existing enum names
+`SHARIA_COMPLIANT`, `HARAM`, and `DOUBTFUL` remain aliases for `COMPLIANT`,
+`NON_COMPLIANT`, and `QUESTIONABLE`; their old string values also map explicitly.
+
+Configure `max_assessment_age_days` explicitly on the provider. There is **no
+universal or default Sharia validity period**: `None` means unconfigured and
+blocks every approval. Nonnegative integer days are accepted; zero permits only
+the report date. The shared gate measures age from `report_date`, inclusively,
+so a fresh verification cannot renew an old assessment. Both report and
+verification dates must be on or before the evaluation date, and verification
+cannot precede the report. An optional `valid_until` further limits approval
+through that date, inclusively; omitting expiry never bypasses the age policy.
+
+`ScreeningRecord.stock` retains the existing symbol-plus-market identity, so
+Saudi and US stocks cannot share assessments merely because tickers match.
+The local provider retains each immutable record, including its source and report
+date. Approval logs include that source, report date, and optional source ID.
+Logging follows the existing opt-in configuration; this is not a persistent audit
+store.
 
 The development provider accepts manually verified `ScreeningRecord` objects or
 a UTF-8 CSV with these exact columns in this order:
 
 ```csv
-symbol,market,status,source,verified_by,verified_on,valid_until
+symbol,market,status,source,verified_by,verified_on,valid_until,methodology,report_date,provenance,source_id,notes
 ```
 
-Use `SAUDI` or `US` for the market, an exact `ShariaStatus` value for status,
-nonempty source/reference and verifier fields, and `YYYY-MM-DD` dates. Obtain
-each record from a trusted external screening source or a human-verified
-dataset. `verified_on` must be the date that evidence was actually available;
-do not backdate today's review to make a historical stock eligible.
+Use `SAUDI` or `US`, explicit status/methodology/provenance enum values, and strict
+`YYYY-MM-DD` dates. `valid_until`, `source_id`, and `notes` may be blank. Required
+evidence fields may not be blank. Old CSV files missing the new metadata columns
+are rejected; the loader never invents AAOIFI methodology, report dates, or
+verification provenance. The dataclass likewise requires explicit `methodology`,
+`report_date`, and `provenance` keyword arguments.
+
+Obtain each assessment from an externally verified report supplied by the
+operator. `verified_on` is when that evidence was actually verified and available;
+do not backdate today's review to make a historical stock eligible. Set
+`review_policy_days` to your explicitly chosen maximum age before loading:
 
 ```python
 from halaltradeai.sharia import LocalScreeningProvider
 
-screening = LocalScreeningProvider.from_csv("data/sharia_verified.csv")
+screening = LocalScreeningProvider.from_csv(
+    "data/sharia_verified.csv", max_assessment_age_days=review_policy_days,
+)
 ```
 
-Both date boundaries are inclusive. Duplicate stocks, missing columns, invalid
-statuses, and malformed records reject the dataset. There is one review interval
-per stock in this scaffold; historical reclassifications require a future provider
-with dated evidence history. Field validation cannot authenticate a source or
-prove that a human performed the review; the operator is responsible for that
-verification and for supplying accurate effective dates.
+Duplicate stocks reject the entire dataset, including conflicting assessments;
+no last-row or preferred-source selection can turn a conflict into approval.
+There is one assessment per stock in this phase. Field validation cannot
+authenticate a report or prove that someone verified it. The operator is
+responsible for truthful provenance and dates. `VERIFIED` means an externally
+verified ruling, never an AI-generated or inferred classification. Mark inferred
+assessments `INFERRED` and sandbox data `SANDBOX`; neither may approve a trade,
+even with `COMPLIANT` status. No sector guessing or financial-ratio calculations
+are performed.
+
+`ZoyaScreeningProvider` is an inactive implementation of the existing
+`ScreeningProvider` boundary: it returns no assessment, makes no network calls,
+and takes no API key. A future production GraphQL implementation must return
+verified evidence under the same identity, methodology, provenance, conflict,
+and date rules, with an explicit age policy; consumer modules need not change.
+**Zoya sandbox responses are test/randomized integration data, never real
+compliance evidence.** No Zoya response parsing or sandbox integration is enabled.
 
 An empty provider approves nothing. If an already-owned stock loses eligibility,
 it can only be liquidated; it cannot generate new strategy entries. Exiting an

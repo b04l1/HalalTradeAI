@@ -7,3 +7,14 @@ __pycache__/
 data/
 logs/
 .coverage
+.pytest_cache/
+.serena/
+
+# Local project-planning exports; not part of this source distribution.
+P6-*.xer
+P6-*.json
+P6-*.html
+P6-*.txt
+P6-*.png
+TP-*.xer
+p6_report.py

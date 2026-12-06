@@ -59,7 +59,7 @@ class PaperTradingAccount:
             decision = check_buy(candidate, quote, quantity, stop_loss_sar, self.limits)
             if not decision.approved:
                 raise ValueError(decision.reason)
-            candidate.buy(quote, quantity, stop_loss_sar)
+            candidate._apply_buy(quote, quantity, stop_loss_sar)
         except ValueError as exc:
             logger.warning("Paper BUY rejected for %s: %s", quote.stock, exc)
             raise

@@ -8,19 +8,26 @@ import unittest
 from halaltradeai.backtesting import run_backtest
 from halaltradeai.market_data import Market, Quote, Stock
 from halaltradeai.paper_trading import PaperTradingAccount
-from halaltradeai.sharia import LocalScreeningProvider, ScreeningRecord, ShariaStatus
+from halaltradeai.portfolio import Portfolio
+from halaltradeai.sharia import (
+    AssessmentProvenance, LocalScreeningProvider, ScreeningRecord, ShariaMethodology, ShariaStatus,
+)
 from halaltradeai.strategy import Action, Signal
+
+TEST_ONLY_MAX_AGE_DAYS = 30  # Synthetic test policy, not an AAOIFI freshness rule.
 
 
 class SimulationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.stock = Stock("TEST_ONLY_STOCK", Market.SAUDI)
         self.record = ScreeningRecord(
-            self.stock, ShariaStatus.SHARIA_COMPLIANT,
+            self.stock, ShariaStatus.COMPLIANT,
             "TEST_ONLY synthetic classification", "TEST_ONLY verifier",
             date(2026, 1, 1), date(2026, 1, 31),
+            methodology=ShariaMethodology.AAOIFI, report_date=date(2026, 1, 1),
+            provenance=AssessmentProvenance.VERIFIED,
         )
-        self.provider = LocalScreeningProvider([self.record])
+        self.provider = LocalScreeningProvider([self.record], max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS)
 
     def quote(self, day: int, price: str = "100") -> Quote:
         return Quote(self.stock, date(2026, 1, day), Decimal(price), Decimal("1"))
@@ -37,11 +44,15 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(account.fills, [])
         self.assertEqual(account.portfolio.positions, {})
 
+    def test_portfolio_has_no_public_purchase_entry_point(self) -> None:
+        self.assertFalse(hasattr(Portfolio(), "buy"))
+
     def test_paper_buy_blocks_all_excluded_and_missing_statuses(self) -> None:
-        providers = [LocalScreeningProvider()]
-        providers.extend(LocalScreeningProvider([replace(self.record, status=status)])
+        providers = [LocalScreeningProvider(), LocalScreeningProvider([self.record])]
+        providers.extend(LocalScreeningProvider([replace(self.record, status=status)],
+                                                max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS)
                          for status in ShariaStatus
-                         if status is not ShariaStatus.SHARIA_COMPLIANT)
+                         if status is not ShariaStatus.COMPLIANT)
         for provider in providers:
             account = PaperTradingAccount(provider)
             with self.assertRaises(ValueError):
@@ -49,6 +60,45 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(account.portfolio.cash_sar, Decimal("2000"))
             self.assertEqual(account.portfolio.positions, {})
             self.assertEqual(account.fills, [])
+            self.assertIsNone(account.as_of)
+
+    def test_paper_buy_blocks_stale_unverified_and_unknown_methodology(self) -> None:
+        for changes in (
+            {"report_date": date(2025, 12, 1)},
+            {"provenance": AssessmentProvenance.INFERRED},
+            {"provenance": AssessmentProvenance.SANDBOX},
+            {"provenance": AssessmentProvenance.UNKNOWN},
+            {"methodology": ShariaMethodology.UNKNOWN},
+        ):
+            with self.subTest(changes=changes):
+                provider = LocalScreeningProvider([replace(self.record, **changes)],
+                                                  max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS)
+                account = PaperTradingAccount(provider)
+                with self.assertRaises(ValueError):
+                    account.buy(self.quote(1), Decimal("95"), 1)
+                self.assertEqual(account.portfolio.cash_sar, Decimal("2000"))
+                self.assertEqual(account.portfolio.positions, {})
+                self.assertEqual(account.fills, [])
+                self.assertIsNone(account.as_of)
+
+    def test_revoked_compliance_blocks_purchase_but_allows_sale(self) -> None:
+        account = PaperTradingAccount(self.provider)
+        self.assertEqual(account.buy(self.quote(1), Decimal("95"), 1), 1)
+        account.screening = LocalScreeningProvider(
+            [replace(self.record, status=ShariaStatus.NON_COMPLIANT)],
+            max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS,
+        )
+        before = (account.portfolio.cash_sar, account.portfolio.positions.copy(),
+                  account.fills.copy(), account.as_of)
+        with self.assertRaisesRegex(ValueError, "not explicitly SHARIA_COMPLIANT"):
+            account.buy(self.quote(2, "110"), Decimal("95"), 1)
+        self.assertEqual(before, (account.portfolio.cash_sar, account.portfolio.positions,
+                                 account.fills, account.as_of))
+        account.sell(self.quote(2, "110"), 1)
+        self.assertEqual(account.portfolio.positions, {})
+        self.assertEqual(account.portfolio.cash_sar, Decimal("2010"))
+        self.assertEqual([fill.action for fill in account.fills], [Action.BUY, Action.SELL])
+        self.assertEqual(account.as_of, self.quote(2).as_of)
 
     def test_no_shorts_overspending_or_invalid_quantities(self) -> None:
         account = PaperTradingAccount(self.provider)
@@ -63,13 +113,14 @@ class SimulationTests(unittest.TestCase):
     def test_rejected_order_preserves_existing_marks_and_ledger(self) -> None:
         account = PaperTradingAccount(self.provider)
         account.buy(self.quote(1), Decimal("95"), 2)
-        before = (account.portfolio.cash_sar, account.portfolio.positions.copy(), account.fills.copy())
+        before = (account.portfolio.cash_sar, account.portfolio.positions.copy(),
+                  account.fills.copy(), account.as_of)
         with self.assertRaises(ValueError):
             account.buy(self.quote(2, "99"), Decimal("95"), 1)
         with self.assertRaises(ValueError):
             account.sell(self.quote(2, "99"), 3)
         self.assertEqual(before, (account.portfolio.cash_sar,
-                                 account.portfolio.positions, account.fills))
+                                 account.portfolio.positions, account.fills, account.as_of))
 
     def test_default_sizing_and_sale_use_cash_only(self) -> None:
         account = PaperTradingAccount(self.provider)
@@ -104,9 +155,14 @@ class SimulationTests(unittest.TestCase):
             def evaluate(self, history):
                 raise AssertionError("Excluded stocks must not reach the strategy")
 
-        account = run_backtest([self.quote(1), self.quote(2)],
-                               LocalScreeningProvider(), NeverCalledStrategy())
-        self.assertEqual(account.fills, [])
+        providers = [LocalScreeningProvider()]
+        for record in (replace(self.record, report_date=date(2025, 12, 1)),
+                       replace(self.record, provenance=AssessmentProvenance.INFERRED)):
+            providers.append(LocalScreeningProvider([record],
+                                                     max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS))
+        for provider in providers:
+            account = run_backtest([self.quote(1), self.quote(2)], provider, NeverCalledStrategy())
+            self.assertEqual(account.fills, [])
 
     def test_compliance_is_checked_again_on_execution_date(self) -> None:
         class BuyStrategy:
@@ -115,7 +171,7 @@ class SimulationTests(unittest.TestCase):
 
         provider = LocalScreeningProvider([
             replace(self.record, valid_until=date(2026, 1, 1)),
-        ])
+        ], max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS)
         account = run_backtest([self.quote(1), self.quote(2)], provider, BuyStrategy())
         self.assertEqual(account.fills, [])
 
@@ -145,10 +201,32 @@ class SimulationTests(unittest.TestCase):
             account.buy(self.quote(3), Decimal("95"), 1)
         self.assertEqual(account.portfolio.positions, {})
 
+    def test_non_compliant_holding_liquidates_at_next_supplied_quote(self) -> None:
+        account = PaperTradingAccount(self.provider)
+        account.buy(self.quote(1), Decimal("95"), 1)
+        account.screening = LocalScreeningProvider(
+            [replace(self.record, status=ShariaStatus.NON_COMPLIANT)],
+            max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS,
+        )
+        account.update_prices([self.quote(2, "110")])
+        self.assertEqual(account.portfolio.positions, {})
+        self.assertEqual([fill.action for fill in account.fills], [Action.BUY, Action.SELL])
+        self.assertEqual(account.portfolio.cash_sar, Decimal("2010"))
+
     def test_expired_screening_liquidates_at_next_supplied_quote(self) -> None:
         provider = LocalScreeningProvider([
             replace(self.record, valid_until=date(2026, 1, 1)),
-        ])
+        ], max_assessment_age_days=TEST_ONLY_MAX_AGE_DAYS)
+        account = PaperTradingAccount(provider)
+        account.buy(self.quote(1), Decimal("95"), 1)
+        account.update_prices([self.quote(2, "110")])
+        self.assertEqual(account.portfolio.positions, {})
+        self.assertEqual(account.fills[-1].action, Action.SELL)
+        self.assertEqual(account.portfolio.cash_sar, Decimal("2010"))
+
+    def test_stale_assessment_liquidates_even_without_explicit_expiry(self) -> None:
+        provider = LocalScreeningProvider([replace(self.record, valid_until=None)],
+                                          max_assessment_age_days=0)
         account = PaperTradingAccount(provider)
         account.buy(self.quote(1), Decimal("95"), 1)
         account.update_prices([self.quote(2, "110")])

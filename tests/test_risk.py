@@ -45,14 +45,14 @@ class RiskTests(unittest.TestCase):
         for index in range(4):
             current = quote(f"TEST_ONLY_{index}")
             self.assertTrue(check_buy(portfolio, current, 4, D("95")).approved)
-            portfolio.buy(current, 4, D("95"))
+            portfolio._apply_buy(current, 4, D("95"))
         self.assertEqual(portfolio.exposure_sar, D("1600"))
         self.assertEqual(portfolio.cash_sar, D("400"))
         self.assertFalse(check_buy(portfolio, quote("TEST_ONLY_EXTRA"), 1, D("95")).approved)
 
     def test_realized_and_unrealized_loss_halt_at_boundary(self) -> None:
         portfolio = Portfolio()
-        portfolio.buy(quote(), 4, D("95"))
+        portfolio._apply_buy(quote(), 4, D("95"))
         portfolio.mark(quote(price="75"))
         self.assertEqual(portfolio.equity_sar, D("1900"))
         self.assertTrue(loss_limit_reached(portfolio))
@@ -72,7 +72,7 @@ class RiskTests(unittest.TestCase):
 
     def test_no_stale_prices_or_scale_in(self) -> None:
         portfolio = Portfolio()
-        portfolio.buy(quote(), 1, D("95"))
+        portfolio._apply_buy(quote(), 1, D("95"))
         self.assertFalse(check_buy(portfolio, quote(), 1, D("95")).approved)
         next_day = DAY + timedelta(days=1)
         new_quote = quote("TEST_ONLY_NEW", day=next_day)
@@ -86,12 +86,12 @@ class RiskTests(unittest.TestCase):
         portfolio = Portfolio()
         for quantity in (21, 0, -1, True, D("1.5")):
             with self.subTest(quantity=quantity), self.assertRaises(ValueError):
-                portfolio.buy(quote(), quantity, D("95"))
+                portfolio._apply_buy(quote(), quantity, D("95"))
         with self.assertRaises(ValueError):
             portfolio.sell(quote(), 1)
         self.assertEqual(portfolio.cash_sar, D("2000"))
         self.assertFalse(portfolio.positions)
-        portfolio.buy(quote(), 4, D("95"))
+        portfolio._apply_buy(quote(), 4, D("95"))
         with self.assertRaises(ValueError):
             portfolio.sell(quote(), 5)
         portfolio.sell(quote(price="101"), 2)

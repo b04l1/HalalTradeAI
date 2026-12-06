@@ -1,4 +1,4 @@
-"""In-memory SAR ledger. Trading callers must also use the shared risk gate."""
+"""In-memory SAR ledger. Purchases must go through PaperTradingAccount.buy."""
 
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -45,7 +45,8 @@ class Portfolio:
                 position, last_price_sar=quote.price_sar, as_of=quote.as_of
             )
 
-    def buy(self, quote: Quote, quantity: int, stop_loss_sar: Decimal) -> None:
+    def _apply_buy(self, quote: Quote, quantity: int, stop_loss_sar: Decimal) -> None:
+        """Internal ledger operation for screened, risk-approved account purchases."""
         self._validate_quantity(quantity)
         require_positive_decimal(stop_loss_sar, "stop_loss_sar")
         if stop_loss_sar >= quote.price_sar:
