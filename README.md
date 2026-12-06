@@ -1,5 +1,7 @@
 # HalalTradeAI — Phase 2B
 
+> **Development disclaimer:** HalalTradeAI is still under active development. It is an experimental research and simulation scaffold, not production trading software, investment advice, or a guarantee of returns. Do not use it for live trading or rely on its outputs without independent verification.
+
 A Python 3.12 scaffold for Sharia-screened stock research, offline backtesting,
 and cash-only paper trading in Saudi and US stocks. Phase 2A adds historical
 **daily OHLCV downloads only**. Default simulation capital is **SAR 2,000**.
